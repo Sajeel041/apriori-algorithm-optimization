@@ -1,0 +1,95 @@
+# =============================================================================
+# CS-378 Semester Project — .gitignore
+# =============================================================================
+
+# ---- Python ----------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+*.egg-info/
+*.egg
+.installed.cfg
+*.manifest
+*.spec
+pip-log.txt
+pip-delete-this-directory.txt
+
+# ---- Virtual environments --------------------------------------------------
+.venv/
+venv/
+env/
+ENV/
+.env
+
+# ---- Jupyter / IPython -----------------------------------------------------
+.ipynb_checkpoints/
+*.ipynb_checkpoints
+
+# ---- IDEs & editors --------------------------------------------------------
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ---- Datasets (FIMI files — too large, public, download separately) -------
+*.dat
+*.dat.gz
+chess.dat
+connect.dat
+accidents.dat
+
+# ---- Generated logs --------------------------------------------------------
+*.log
+results/*.log
+results/run.log
+results/accidents.log
+results/candidates.log
+results/connect_accidents.log
+results/chess_smoke.log
+
+# ---- LaTeX build artefacts -------------------------------------------------
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.lof
+*.lot
+*.out
+*.synctex.gz
+*.synctex(busy)
+*.toc
+*.nav
+*.snm
+*.vrb
+*.dvi
+*.ps
+report/*.pdf
+*.pdf
+
+# ---- Archives & temporary artefacts ----------------------------------------
+*.zip
+*.tar.gz
+*.tar
+*.7z
+*.rar
+*.tmp
+*.bak
+*.orig
+
+# ---- Project-specific submission artefacts ---------------------------------
+CS378_Project_Submission/
+CS378_Project_Submission.zip

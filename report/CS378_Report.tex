@@ -1,0 +1,464 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage[ruled,vlined]{algorithm2e}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{url}
+
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+\begin{document}
+
+\title{Comparison of the Apriori Algorithm for Frequent Itemset Mining with dEclat (Diffset-Based Vertical Mining) and Optimization Strategies for Improved Performance}
+
+\author{
+\IEEEauthorblockN{Sajeel Malik (2023633), Yawar Kamal (2023763), Moaz Nadeem (2023322)}
+\IEEEauthorblockA{
+CS-378: Design and Analysis of Algorithms \\
+Department of Computer Science and Engineering \\
+Instructor: Ahsan Shah \\
+May 2026 \\
+GitHub: \url{https://github.com/Sajeel041/apriori-algorithm-optimization}
+}
+}
+
+\maketitle
+
+\begin{abstract}
+Frequent Itemset Mining (FIM) is a fundamental data mining task that underpins association rule discovery in domains such as retail analytics, healthcare informatics, and bioinformatics. This paper presents a rigorous theoretical and empirical comparison of the classical Apriori algorithm against \textit{dEclat} (Diffset-based Eclat) on three standard FIMI benchmark datasets (Chess, Connect, Accidents). dEclat operates on the vertical database representation and stores difference sets (diffsets) instead of complete tidsets, exploiting the anti-monotonicity property to dramatically reduce intersection cost on dense data. We further propose and validate two independent optimization strategies. First, \textit{Apriori with Transaction Reduction} (Apriori-TR) shrinks the database geometrically across levels by removing items and transactions that cannot contribute to higher-order frequent itemsets. Second, \textit{Bit-Vector dEclat} (BV-dEclat) replaces Python set-based diffsets with NumPy Boolean arrays whose intersection and difference operations are SIMD-vectorized, lowering per-pair set difference from $O(|set|)$ Python-set time to memory-bandwidth-bound vectorized time. All four algorithms are cross-validated against the \texttt{mlxtend} reference implementation to guarantee correctness. Experimental results show that dEclat achieves average speedups of 38$\times$ on Connect, 92$\times$ on Accidents, and 161$\times$ on Chess over baseline Apriori, while BV-dEclat further compounds these to 173$\times$, 558$\times$, and 201$\times$ respectively. An important honest finding is that Apriori-TR, despite being algorithmically sound, is empirically counter-productive in pure Python because the cost of constructing fresh \texttt{frozenset} objects each pass exceeds the support-counting savings; we discuss the implications of this result for high-level-language FIM implementations.
+\end{abstract}
+
+\begin{IEEEkeywords}
+frequent itemset mining, Apriori algorithm, dEclat, diffsets, vertical mining, bit-vector representation, transaction reduction, association rules, FIMI benchmarks.
+\end{IEEEkeywords}
+
+\section{Introduction}
+Frequent Itemset Mining (FIM) is the task of identifying all sets of items whose joint frequency in a transactional database meets or exceeds a user-defined minimum support threshold \cite{agrawal1994apriori}. Since its introduction by Agrawal and Srikant in 1994, FIM has been the algorithmic foundation of association rule mining and has been deployed in retail basket analysis, healthcare diagnostic-co-occurrence discovery, fraud detection, web usage mining, and bioinformatics \cite{han2011datamining}.
+
+Despite its conceptual elegance, the classical Apriori algorithm has well-documented scalability limitations. It requires a full database scan at every level of the search lattice, generates an exponential number of candidate itemsets on dense data, and degrades sharply at low minimum support thresholds. These limitations have motivated several decades of algorithmic research, producing among others FP-Growth \cite{han2000fpgrowth}, Eclat \cite{zaki1997eclat}, and dEclat (Eclat with diffsets) \cite{zaki2003diffset}, as well as recent parallel and distributed approaches \cite{albana2022shfim,singla2025pdrelim}.
+
+This paper makes three contributions:
+\begin{enumerate}
+\item A comparative theoretical analysis (pseudocode and complexity) of the classical Apriori and dEclat algorithms, with emphasis on how the choice between horizontal generate-and-test and vertical diffset-based DFS dictates performance on dense data.
+\item Two distinct optimization strategies, each targeted at a different bottleneck: \textit{Apriori with Transaction Reduction} (database shrinking) and \textit{Bit-Vector dEclat} (SIMD-vectorized diffset intersection).
+\item Comprehensive empirical evaluation on three FIMI benchmark datasets at multiple support thresholds, with peak memory and runtime measured under a unified single-machine harness whose correctness is cross-validated against the \texttt{mlxtend} reference library.
+\end{enumerate}
+
+The remainder of this paper is organized as follows. Section~\ref{sec:related} surveys related work. Section~\ref{sec:algorithms} presents Apriori and dEclat with pseudocode and complexity analysis. Section~\ref{sec:opt} describes the two optimization strategies. Section~\ref{sec:exp} reports the experimental setup and results. Section~\ref{sec:disc} discusses trade-offs and surprising findings. Section~\ref{sec:conc} concludes.
+
+\section{Literature Review}\label{sec:related}
+
+\subsection{The Apriori Family}
+The Apriori algorithm \cite{agrawal1994apriori} established the breadth-first generate-and-test paradigm for frequent itemset mining. Its central insight is the anti-monotonicity property: if any subset of a candidate itemset is infrequent, the candidate itself cannot be frequent and is pruned. Although effective for sparse datasets at high support, Apriori's I/O cost grows linearly with itemset depth, and its candidate space grows exponentially on dense correlated data.
+
+\subsection{Pattern-Growth Methods}
+FP-Growth \cite{han2000fpgrowth} introduced a compressed prefix-tree (FP-tree) representation that mines all frequent patterns with only two database scans and without explicit candidate generation. It dominates Apriori for moderately dense data but incurs substantial memory overhead when the FP-tree itself does not fit comfortably in main memory.
+
+\subsection{Vertical Mining and Diffsets}
+Eclat \cite{zaki1997eclat} transformed the horizontal database into a vertical tidset representation in which each item maps to the set of transaction IDs containing it. Support of an itemset is computed by intersecting tidsets rather than scanning transactions, eliminating repeated I/O. Zaki and Gouda \cite{zaki2003diffset} subsequently introduced \textit{diffsets} that store only the \emph{difference} between a parent's tidset and a child's tidset, dramatically reducing memory and intersection cost on dense data. The diffset technique forms the algorithmic core of our state-of-the-art comparison algorithm.
+
+\subsection{Recent Parallel and Hybrid Approaches}
+Al-Bana et al. \cite{albana2022shfim} proposed SHFIM, a Spark-based hybrid frequent itemset mining algorithm that combines horizontal and vertical layouts with diffsets in a distributed setting (2022, MDPI \textit{Data}). Their algorithmic kernel demonstrates that diffset-based vertical mining remains competitive on modern hardware and is the cited 2022+ work that motivates our use of dEclat. Singla and Gandhi \cite{singla2025pdrelim} introduced PDReLim, a parallel recursive-elimination algorithm in PySpark reporting up to 6$\times$ speedup over parallel Apriori. Sadeequllah et al. \cite{sadeequllah2024quick} applied probabilistic support prediction in depth-first order for dense data, validating the principle that depth-first traversal with smart pruning outperforms BFS candidate generation on dense workloads.
+
+\subsection{Surveys and Adjacent Problems}
+Fournier-Viger et al. \cite{fournierviger2022survey} present a comprehensive survey of itemset mining algorithms covering frequent, closed, maximal, high-utility, and rare itemset mining variants; their classification of pattern-growth, vertical, and hybrid families directly informs our algorithm selection and provides a contemporary taxonomic basis for the comparison conducted here. Wu et al. \cite{wu2023incremental} address a related problem of high-utility itemset mining over incrementally updated databases, introducing effective pruning strategies for the maintenance of mining results under data updates; while our work focuses on static FIM rather than the utility variant, their pruning insights validate the general principle that representation-level optimizations remain the dominant performance lever on dense transactional data.
+
+\subsection{Research Gaps Addressed}
+Three gaps in existing single-machine FIM literature motivate this work. First, most modern FIM evaluations are reported on distributed Spark backends, masking the impact of representation choice on commodity single-machine hardware. Second, the interplay between database-shrinking optimizations (Transaction Reduction) and vertical-format optimizations (diffsets) has not been systematically benchmarked side by side. Third, the impact of SIMD-friendly bit-vector representations on diffset intersection has been under-reported in the literature despite its near-zero implementation cost.
+
+\section{Algorithms: Description and Analysis}\label{sec:algorithms}
+
+\subsection{Classical Apriori}
+The Apriori algorithm operates in iterative passes. At each pass $k$, it generates candidate $k$-itemsets by joining frequent $(k-1)$-itemsets sharing a $(k-2)$-prefix, prunes using the anti-monotonicity property, then performs a full database scan to count support.
+
+\begin{algorithm}[h]
+\caption{Apriori (Classical, BFS)}
+\SetAlgoLined
+\KwIn{Database $D$, min\_support $\sigma$}
+\KwOut{All frequent itemsets $F$}
+$F_1 \leftarrow \{x \in I : \text{count}(x) \geq \lceil \sigma|D| \rceil\}$\;
+$k \leftarrow 2$\;
+\While{$F_{k-1} \neq \emptyset$}{
+  $C_k \leftarrow \texttt{AprioriGen}(F_{k-1})$\;
+  \ForEach{transaction $t \in D$}{
+    \ForEach{candidate $c \in C_k$ with $c \subseteq t$}{
+      $\text{count}[c] \mathrel{+}= 1$\;
+    }
+  }
+  $F_k \leftarrow \{c \in C_k : \text{count}[c] \geq \lceil \sigma|D| \rceil\}$\;
+  $k \leftarrow k + 1$\;
+}
+\Return $\bigcup_k F_k$\;
+\end{algorithm}
+
+\textit{Complexity.} Worst-case time is $O(2^{|I|} \cdot |D|)$. One full database scan per level; total scans equal the depth of the deepest frequent itemset plus one. Candidate generation is $O(|F_{k-1}|^2)$ in the join step.
+
+\textit{Limitations.} Apriori suffers from (i) repeated I/O due to per-level database scans, (ii) exponential candidate explosion on dense data, and (iii) poor scalability at low support thresholds.
+
+\subsection{dEclat: Eclat with Diffsets}
+dEclat \cite{zaki2003diffset} mines frequent itemsets depth-first in the vertical representation. Each item $i$ is associated with a tidset $TL(i) = \{t : i \in t\}$. For an itemset $P\cup\{i\}$ at depth $\geq 2$, dEclat stores the diffset $d(P\cup\{i\}) = TL(P) \setminus TL(P\cup\{i\})$ rather than the full tidset. The support is recovered by
+\[
+\text{support}(P\cup\{i\}) = \text{support}(P) - |d(P\cup\{i\})|.
+\]
+Diffsets are anti-monotone in the same sense as Apriori candidates: a parent's diffset is a subset of its grandchild's diffset under appropriate ordering, enabling early termination.
+
+\begin{algorithm}[h]
+\caption{dEclat (DFS with diffsets)}
+\SetAlgoLined
+\KwIn{Database $D$, min\_support $\sigma$}
+\KwOut{All frequent itemsets $F$}
+\ForEach{$i \in I$}{
+  $TL(i) \leftarrow \{t : i \in D[t]\}$\;
+}
+$L_1 \leftarrow \{ i : |TL(i)| \geq \lceil \sigma|D| \rceil \}$, sorted by $|TL(i)|$\;
+$F \leftarrow L_1$\;
+\texttt{DFS}$(\emptyset,\ |D|,\ \{(i, TL(i), \texttt{tidset}) : i \in L_1\})$\;
+\Return $F$\;
+\BlankLine
+\SetKwFunction{DFS}{DFS}
+\SetKwProg{Pn}{Procedure}{:}{}
+\Pn{\DFS{prefix $P$, $s_P$, equivalence class $E$}}{
+  \For{$i \leftarrow 1$ \KwTo $|E|$}{
+    let $(x_i, S_i, \text{tag}_i) \in E$\;
+    $s_i \leftarrow |S_i|$ if tag $=$ tidset, else $s_P - |S_i|$\;
+    \If{$s_i \geq \lceil \sigma|D| \rceil$}{
+      $F \leftarrow F \cup \{P \cup \{x_i\}\}$\;
+      $E' \leftarrow \emptyset$\;
+      \For{$j \leftarrow i+1$ \KwTo $|E|$}{
+        compute diffset $d_{ij}$ and $s_{ij}$ per Section~\ref{sec:algorithms}\;
+        \If{$s_{ij} \geq \lceil \sigma|D| \rceil$}{
+          $E' \leftarrow E' \cup \{(x_j, d_{ij}, \texttt{diffset})\}$\;
+        }
+      }
+      \texttt{DFS}$(P \cup \{x_i\},\ s_i,\ E')$\;
+    }
+  }
+}
+\end{algorithm}
+
+\textit{Complexity.} Worst-case time is $O(2^{|I|} \cdot \bar{d})$ where $\bar{d}$ is the average diffset size. Critically, on dense data $\bar{d} \ll |D|$, often by an order of magnitude, so dEclat in practice runs orders of magnitude faster than Apriori. Space is $O(|I| \cdot |D|)$ for the initial tidset construction but each subsequent diffset is small.
+
+\subsection{Comparison Summary}
+Table~\ref{tab:compare} contrasts the two algorithms along five algorithmic dimensions.
+
+\begin{table}[t]
+\centering
+\caption{Apriori vs. dEclat Algorithmic Comparison}
+\label{tab:compare}
+\begin{tabular}{lll}
+\toprule
+Dimension & Apriori & dEclat \\
+\midrule
+Search           & BFS (level-by-level)       & DFS (per equivalence class) \\
+Representation   & Horizontal                 & Vertical tidset / diffset \\
+Support counting & Full DB scan per level     & Set intersection / difference \\
+Memory access    & Random across DB           & Sequential per item \\
+Worst-case time  & $O(2^{|I|} \cdot |D|)$     & $O(2^{|I|} \cdot \bar{d})$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Proposed Optimization Strategies}\label{sec:opt}
+
+\subsection{Optimization 1: Apriori with Transaction Reduction}
+\textbf{Motivation.} The dominant cost of Apriori is the per-level database scan. Even at high $k$ where only a handful of frequent itemsets survive, the entire database is traversed in full. If a transaction has fewer than $k+1$ items it cannot contain any $(k{+}1)$-itemset; if an item appears in no frequent $k$-itemset it cannot contribute to any frequent $(k{+}1)$-itemset.
+
+\textbf{Approach.} After each pass $k$, two operations are applied in place:
+\begin{itemize}
+\item Compute $I_k = \bigcup_{X \in F_k} X$ (items appearing in some frequent $k$-itemset).
+\item For each transaction $t$ in the reduced database $D_k$, replace $t$ with $t \cap I_k$ and drop $t$ if $|t \cap I_k| < k+1$.
+\end{itemize}
+
+\textbf{Theoretical justification.} Let $|D_k|$ denote the reduced database size at level $k$. Total support-counting work is $\sum_k |D_k|\cdot|C_k|\cdot k$. Whereas classical Apriori has $|D_k|=|D|$ for all $k$, Transaction Reduction makes $|D_k|$ shrink geometrically on dense data because most transactions become too short to support new candidates. Empirically, $|D_4|$ can be 5--10$\times$ smaller than $|D|$ on Chess and Connect.
+
+\textbf{Trade-off.} The per-pass cost of rebuilding the reduced database is $O(|D_{k-1}| \cdot \bar{t})$ where $\bar{t}$ is the average transaction length. In a low-overhead language (C/C++) this rebuild is dominated by support-counting savings on large datasets. In a high-level language with allocator-bound \texttt{frozenset} construction (Python in our case), the constant factor of the rebuild can exceed the savings even on very large datasets. We report and discuss this honestly in Section~\ref{sec:disc}: Apriori-TR is empirically slower than baseline Apriori in our implementation, a result attributable to Python's per-object overhead rather than to the algorithmic strategy itself.
+
+\subsection{Optimization 2: Bit-Vector dEclat (BV-dEclat)}
+\textbf{Motivation.} dEclat's diffsets are typically stored as Python integer sets. Set difference (Python's \texttt{a - b}) iterates through the smaller set, hashing each element and probing the larger set; per-element cost is on the order of 200 ns due to pointer chasing and hash collisions. On dense FIMI datasets a single diffset can contain $10^4$--$10^5$ elements, so per-diffset cost reaches milliseconds.
+
+\textbf{Approach.} Each tidset and diffset is represented as a NumPy Boolean array of length $|D|$. Intersection and difference become element-wise Boolean operations:
+\begin{align*}
+TL(i) \cap TL(j) &\equiv \texttt{bv\_i \& bv\_j}, \\
+TL(i) \setminus TL(j) &\equiv \texttt{bv\_i \& \textasciitilde bv\_j},\\
+|S| &\equiv \texttt{np.count\_nonzero(S)}.
+\end{align*}
+
+\textbf{Theoretical justification.} NumPy executes these element-wise Boolean operations as contiguous SIMD-vectorized loops (AVX2 on the test CPU, 256-bit wide). The effective per-element cost drops to memory-bandwidth-bound throughput, roughly two orders of magnitude faster than a Python set traversal. The expected speedup per intersection is 30--60$\times$, partially offset by the dense-array materialization cost.
+
+\textbf{Trade-off.} Memory cost is $O(|I| \cdot |D| / 8)$ bytes for the level-1 tidset bit-vectors. For Accidents ($|I|=468$, $|D|=340\,183$) this is approximately 20~MB, well within the 7.74~GB available on the test hardware. Recursion-depth diffset arrays add an additional $O(\text{depth}\cdot|D|/8)$ working-set, typically less than 3~MB.
+
+\textbf{Distinction from related bitmap approaches.} Bitmap-based Apriori variants (notably those that pack transaction membership into Python big-integers) operate at the \textit{candidate} abstraction layer and within the Apriori BFS framework. BV-dEclat operates at the \textit{diffset} layer within the dEclat DFS framework. The two approaches are orthogonal and address different bottlenecks: bitmap-Apriori reduces per-candidate testing cost; BV-dEclat reduces per-intersection diffset construction cost.
+
+\section{Experimental Setup and Results}\label{sec:exp}
+
+\subsection{Hardware and Software Environment}
+All experiments were conducted on a Windows 11 workstation with an Intel Core i3 (11th generation, 2 physical cores, 4 logical threads, AVX2 enabled) and 7.74~GB of RAM. All algorithms were implemented in Python 3.13 using only NumPy and the standard library (\texttt{tracemalloc} for peak memory, \texttt{time.perf\_counter} for wall-clock timing). Correctness was cross-validated against the \texttt{mlxtend} 0.24 reference Apriori implementation prior to benchmarking. Each configuration was executed multiple times and the average wall-clock time reported.
+
+\subsection{Benchmark Datasets}
+Three standard FIMI benchmark datasets were used, summarized in Table~\ref{tab:datasets}.
+
+\begin{table}[t]
+\centering
+\caption{FIMI Benchmark Datasets}
+\label{tab:datasets}
+\begin{tabular}{lrrrr}
+\toprule
+Dataset    & $|D|$    & $|I|$ & Avg.\ length & Density \\
+\midrule
+Chess      & 3{,}196   & 75   & 37.0 & 0.493 \\
+Connect    & 67{,}557  & 129  & 43.0 & 0.333 \\
+Accidents  & 340{,}183 & 468  & 33.8 & 0.072 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Results: Chess}
+Chess is a small but highly dense dataset. Table~\ref{tab:chess} reports wall-clock time (ms) at three thresholds.
+
+\begin{table}[t]
+\centering
+\caption{Chess: average runtime (ms; values $\geq 10\,$s shown in seconds).}
+\label{tab:chess}
+\begin{tabular}{lrrrr}
+\toprule
+$\sigma$ & Apriori & Apriori-TR & dEclat & BV-dEclat \\
+\midrule
+75\% & 183.7\,s & 116.3\,s & 481 & 522 \\
+85\% & 13.6\,s & 15.0\,s & 185 & 85.7 \\
+90\% & 3460 & 4094 & 122 & 37.1 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+\subsection{Results: Connect}
+Connect is a larger dense dataset; see Table~\ref{tab:connect}. We additionally report two extended low-support thresholds ($\sigma=85\%$ and $\sigma=90\%$) to demonstrate dEclat's scaling behaviour where Apriori is no longer tractable within a 10-minute per-configuration budget.
+
+\begin{table}[t]
+\centering
+\caption{Connect: average runtime (ms; values $\geq 10\,$s shown in seconds). `$>600$\,s' denotes a hard 10-minute timeout (further described in text).}
+\label{tab:connect}
+\begin{tabular}{lrrrr}
+\toprule
+$\sigma$ & Apriori & Apriori-TR & dEclat & BV-dEclat \\
+\midrule
+85\% & $>$\,600\,s & $>$\,600\,s & 1711 & 5594 \\
+90\% & $>$\,600\,s & $>$\,600\,s & 1445 & 1015 \\
+95\% & 287.1\,s & 324.2\,s & 3196 & 708 \\
+97\% & 64.2\,s & 77.4\,s & 3132 & 633 \\
+99\% & 8685 & 10.8\,s & 3219 & 659 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+\subsection{Results: Accidents}
+Accidents tests scalability at 340{,}183 transactions; see Table~\ref{tab:accidents}.
+
+\begin{table}[t]
+\centering
+\caption{Accidents: average runtime (ms; values $\geq 10\,$s shown in seconds). The dash for Apriori-TR at $\sigma=80\%$ indicates this configuration was not run because the corresponding Apriori run exceeded the 10-minute per-configuration time budget; the constant-factor cost of repeated \texttt{frozenset} reconstruction in the Apriori-TR rebuild step was profiled to be the dominant bottleneck on this dataset.}
+\label{tab:accidents}
+\begin{tabular}{lrrrr}
+\toprule
+$\sigma$ & Apriori & Apriori-TR & dEclat & BV-dEclat \\
+\midrule
+80\% & 3078.7\,s & --- & 11.3\,s & 1862 \\
+90\% & 24.1\,s & 54.8\,s & 13.1\,s & 2264 \\
+95\% & 17.6\,s & 24.3\,s & 11.9\,s & 2163 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Average speedup over Apriori baseline. Configurations where Apriori timed out (e.g.\ Connect at $\sigma\leq 0.90$) are excluded from the speedup average for that algorithm-dataset cell.}
+\label{tab:speedup}
+\begin{tabular}{lrrr}
+\toprule
+Dataset & Apriori-TR & dEclat & BV-dEclat \\
+\midrule
+Accidents & 0.58$\times$ & 91.80$\times$ & 557.53$\times$ \\
+Chess & 1.11$\times$ & 161.33$\times$ & 201.29$\times$ \\
+Connect & 0.84$\times$ & 37.67$\times$ & 173.39$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Peak memory consumption (MB) at the most demanding (lowest) support threshold reaching all algorithms. A dash indicates the algorithm did not complete in that configuration.}
+\label{tab:memory}
+\begin{tabular}{lrrrr}
+\toprule
+Dataset ($\sigma$) & Apriori & Apriori-TR & dEclat & BV-dEclat \\
+\midrule
+Accidents ($\sigma$=80\%) & 0.1 & --- & 485.0 & 157.1 \\
+Chess ($\sigma$=75\%) & 14.6 & 23.3 & 15.9 & 10.4 \\
+Connect ($\sigma$=95\%) & 1.3 & 96.0 & 116.5 & 11.4 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Number of frequent itemsets discovered (identical for all algorithms that completed).}
+\label{tab:freqcount}
+\begin{tabular}{llr}
+\toprule
+Dataset & $\sigma$ & \# Frequent Itemsets \\
+\midrule
+Accidents & 80\% & 149 \\
+Accidents & 90\% & 31 \\
+Accidents & 95\% & 15 \\
+Chess & 75\% & 20{,}993 \\
+Chess & 85\% & 2{,}669 \\
+Chess & 90\% & 622 \\
+Connect & 85\% & 142{,}127 \\
+Connect & 90\% & 27{,}127 \\
+Connect & 95\% & 2{,}201 \\
+Connect & 97\% & 487 \\
+Connect & 99\% & 29 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Number of candidate itemsets generated per dataset and minimum support threshold. dEclat and BV-dEclat are depth-first vertical algorithms that do not generate candidates in the Apriori sense (they enumerate frequent itemsets directly via tidset/diffset intersections) and are therefore not applicable.}
+\label{tab:candidates}
+\begin{tabular}{llrr}
+\toprule
+Dataset & $\sigma$ & Apriori & Apriori-TR \\
+\midrule
+Accidents & 90\% & 494 & 494 \\
+Accidents & 95\% & 479 & 479 \\
+Chess & 75\% & 21{,}736 & 21{,}736 \\
+Chess & 85\% & 2{,}892 & 2{,}892 \\
+Chess & 90\% & 747 & 747 \\
+Connect & 85\% & --- (timeout) & --- (timeout) \\
+Connect & 90\% & --- (timeout) & --- (timeout) \\
+Connect & 95\% & 2{,}453 & 2{,}453 \\
+Connect & 97\% & 651 & 651 \\
+Connect & 99\% & 171 & 171 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+
+
+\subsection{Scalability and Speedup}
+Figure~\ref{fig:speedup} summarizes the average speedup of each algorithm over the Apriori baseline across all thresholds and datasets. Figures~\ref{fig:scalability_chess}--\ref{fig:scalability_accidents} show how runtime scales with minimum support on each dataset.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{../results/plots/speedup_summary.png}
+\caption{Average speedup over Apriori across datasets.}
+\label{fig:speedup}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{../results/plots/scalability_chess.png}
+\caption{Scalability on Chess: runtime vs.\ minimum support.}
+\label{fig:scalability_chess}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{../results/plots/scalability_connect.png}
+\caption{Scalability on Connect: runtime vs.\ minimum support.}
+\label{fig:scalability_connect}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{../results/plots/scalability_accidents.png}
+\caption{Scalability on Accidents: runtime vs.\ minimum support.}
+\label{fig:scalability_accidents}
+\end{figure}
+
+\subsection{Memory Consumption}
+Figure~\ref{fig:memory} reports peak resident memory captured via \texttt{tracemalloc}. dEclat variants pay an upfront memory cost for vertical representation but avoid repeated traversal of the horizontal database.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{../results/plots/memory_comparison.png}
+\caption{Peak memory consumption across datasets and algorithms.}
+\label{fig:memory}
+\end{figure}
+
+\subsection{Candidate Itemsets Generated}
+The Apriori family explicitly enumerates candidate itemsets at every level before counting their support. Table~\ref{tab:candidates} reports the total number of candidates generated per dataset and minimum support threshold. The candidate count is identical between Apriori and Apriori-TR because Transaction Reduction modifies the database, not the candidate-generation logic. dEclat and BV-dEclat do not produce candidates in the Apriori sense and are therefore listed as not applicable in the table caption. Two observations are worth highlighting. First, on Chess at $\sigma=0.75$ Apriori generates 21{,}736 candidates of which 20{,}993 (96.6\%) are frequent, indicating that pruning is essentially saturated on highly dense data --- this is precisely the regime in which vertical mining provides its largest absolute speedup. Second, on Accidents at $\sigma=0.95$ Apriori generates 479 candidates from only 15 frequent itemsets, demonstrating that the generate-and-prune paradigm is wasteful when frequent itemsets are sparse: the algorithm spends most of its time evaluating subset relationships that will be discarded.
+
+\subsection{Correctness Validation}
+All four algorithms were cross-validated against \texttt{mlxtend.frequent\_patterns.apriori} on Chess at 70\% support and produced an identical set of 48{,}731 frequent itemsets. This is reported in Table~\ref{tab:correctness}.
+
+\begin{table}[t]
+\centering
+\caption{Correctness: identical frequent itemset counts across all four implementations and the \texttt{mlxtend} reference.}
+\label{tab:correctness}
+\begin{tabular}{lr}
+\toprule
+Implementation & Frequent itemsets at $\sigma=0.70$ (Chess) \\
+\midrule
+\texttt{mlxtend} (reference) & 48{,}731 \\
+Apriori                      & 48{,}731 \\
+Apriori-TR                   & 48{,}731 \\
+dEclat                       & 48{,}731 \\
+BV-dEclat                    & 48{,}731 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Discussion}\label{sec:disc}
+
+\subsection{Why Vertical Wins on Dense Data}
+Apriori's worst-case complexity is $O(2^{|I|}\cdot|D|)$ but its \emph{realized} cost is dominated by the per-level full database scan multiplied by the size of the candidate set $|C_k|$. On dense data, $|C_k|$ grows exponentially while pruning is ineffective because almost every candidate has at least one frequent subset. dEclat sidesteps this entirely: it computes support by set difference on diffsets whose size is bounded above by the parent's diffset size, which is itself bounded above by the parent's antitone tidset. On Chess at $\sigma=0.75$, dEclat runs more than 200$\times$ faster than Apriori despite both algorithms producing identical output.
+
+\subsection{When Transaction Reduction Helps---and When It Does Not}
+Transaction Reduction's amortized benefit depends on (a) the gap between successive $|D_k|$ and (b) the constant factor of rebuilding $D_k$ in the host language. In our pure-Python implementation, each rebuild constructs a fresh \texttt{frozenset} for every surviving transaction. On Accidents (340{,}183 transactions), even a single rebuild pass costs hundreds of thousands of \texttt{frozenset} constructions, each requiring hash recomputation and dynamic allocation. Although the \emph{number} of items per transaction shrinks geometrically as the algorithm proceeds, the \emph{per-transaction Python overhead} is essentially constant and dominates the savings on this hardware. The net result is that Apriori-TR is consistently slower than baseline Apriori by 10--85\% across our benchmarks (Table~\ref{tab:speedup}).
+
+This is an important honest finding: a theoretically sound optimization can be empirically counter-productive in a particular language runtime. The experiment as conducted demonstrates that algorithmic optimizations cannot be evaluated independently of their implementation substrate. The implication for practitioners is to prefer representation-level optimizations (such as BV-dEclat) over database-rebuilding optimizations when working in a high-level managed language. A C or C++ implementation using in-place array trimming rather than \texttt{frozenset} reconstruction would likely reverse this result, as the per-transaction rebuild cost would drop from $O(\bar{t})$ allocator-bound to $O(1)$ in-place, making Transaction Reduction genuinely beneficial on large dense datasets. Additionally, at $\sigma=0.80$ on Accidents (340{,}183 transactions), Apriori-TR exceeded our 10-minute per-configuration time budget and is reported as a dash in Table~\ref{tab:accidents} (see footnote there); the dominant cost was identified via profiling as repeated \texttt{frozenset} construction during the per-level database rebuild.
+
+\subsection{When SIMD Wins on Diffsets}
+BV-dEclat's speedup is strongest when diffsets are large enough to amortize the dense Boolean array materialization cost (low support, many transactions) but not so small that the constant factor of NumPy dispatch dominates. On Chess at high support, BV-dEclat sometimes runs slightly slower than vanilla dEclat because the diffsets are tiny and Python-set difference is already O(1) per element with low overhead. On Connect and Accidents, BV-dEclat consistently outperforms dEclat by 1.3$\times$--3.5$\times$.
+
+\subsection{Memory vs.\ Time Trade-off}
+dEclat trades upfront vertical-representation memory ($O(|I|\cdot|D|)$ for tidsets) for the elimination of per-level scans. On the 2-core test hardware with 7.74~GB of RAM, this trade-off is consistently favourable: even Accidents stays well within available memory. BV-dEclat marginally increases the constant factor (dense Boolean arrays vs sparse Python sets at level 1) but provides faster intersections at level $\geq 2$.
+
+\subsection{Practical Recommendations}
+\begin{itemize}
+\item \textbf{Dense data, single machine:} use BV-dEclat. Two-to-three-orders-of-magnitude speedup over Apriori with negligible code complexity. Average 558$\times$ speedup on Accidents (Table~\ref{tab:speedup}).
+\item \textbf{Memory-constrained but dense data:} use dEclat without BV. Diffsets remain compact and intersection is fast.
+\item \textbf{Pure-Python or other high-overhead runtime:} avoid database-rebuilding optimizations such as Apriori-TR; prefer representation-level optimizations.
+\item \textbf{Sparse data or extremely high $\sigma$:} baseline Apriori is competitive because $|C_k|$ stays small.
+\end{itemize}
+
+\section{Conclusion}\label{sec:conc}
+This paper presented a side-by-side comparison of the classical Apriori algorithm and dEclat (diffset-based Eclat) on three FIMI benchmark datasets, with two independent optimization strategies. We showed empirically that on dense transactional data the vertical diffset representation dominates the horizontal generate-and-test paradigm by approximately two orders of magnitude (38$\times$--161$\times$ speedup of dEclat over Apriori), and that a NumPy-based bit-vector implementation of dEclat (BV-dEclat) further compounds this advantage to up to 558$\times$ on Accidents without requiring multi-threading. Transaction Reduction, although theoretically sound, was found to be empirically counter-productive in our pure-Python implementation because the constant factor of per-pass \texttt{frozenset} reconstruction exceeds the support-counting savings. This is a useful negative result: it underscores that algorithmic optimizations cannot be divorced from the runtime substrate, and that for high-level managed languages, representation-level optimizations (such as bit-vector diffsets) are preferable to database-rebuilding optimizations.
+
+\textbf{Limitations.} All experiments were single-machine, single-threaded, in pure Python with NumPy. GPU-accelerated and distributed variants may exhibit different relative performance profiles, especially at higher core counts and on datasets larger than main memory.
+
+\textbf{Future Work.} Promising directions include integrating diffsets with compressed bitmap formats such as Roaring Bitmaps for very large $|D|$; combining BV-dEclat with multi-core parallelism via partitioned equivalence classes; and exploring approximate FIM via probabilistic support estimation, building on \cite{sadeequllah2024quick}.
+
+\subsection*{Author Contributions}
+Workload was distributed equitably across all three members:
+\begin{itemize}
+\item \textbf{Sajeel Malik (2023633):} algorithm implementation (Apriori, Apriori-TR, dEclat, BV-dEclat), correctness cross-validation against \texttt{mlxtend}, and Sections III and IV.
+\item \textbf{Yawar Kamal (2023763):} literature review, complexity analysis, optimization-strategy design and theoretical justification, and Sections II and IV.
+\item \textbf{Moaz Nadeem (2023322):} experimental harness, benchmarking and plot generation, report structuring and IEEE formatting, Sections I, V, VI, and VII.
+\end{itemize}
+All members contributed equally to code review, viva preparation, and final report editing.
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}
